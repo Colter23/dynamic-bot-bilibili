@@ -1,5 +1,6 @@
 package top.colter.dynamic.bilibili
 
+import top.colter.dynamic.core.config.ConfigFieldType
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -40,9 +41,16 @@ class BilibiliPublisherConfigFormTest {
             sections.getValue("动态与直播").map { it.path },
         )
         assertEquals(
-            listOf("followGroupName", "shortUrlResolveTimeoutSeconds"),
+            listOf("followGroupName", "shortUrlResolveTimeoutSeconds", "additionalShortUrlHosts"),
             sections.getValue("关注与链接").map { it.path },
         )
+        assertEquals(ConfigFieldType.TEXT, sections.getValue("关注与链接").last().type)
+        assertEquals("SHORT_URL_HOST_LIST", sections.getValue("关注与链接").last().component)
+        assertFalse(sections.getValue("关注与链接").last().restartRequired)
+
+        val shortUrlTimeoutField = sections.getValue("关注与链接").single { it.path == "shortUrlResolveTimeoutSeconds" }
+        assertTrue(shortUrlTimeoutField.description.contains("直连"))
+        assertTrue(shortUrlTimeoutField.description.contains("系统代理"))
     }
 
     @Test
@@ -62,6 +70,19 @@ class BilibiliPublisherConfigFormTest {
         }
         assertFailsWith<IllegalArgumentException> {
             BilibiliPublisherConfigForm.validate(BilibiliPublisherConfig(shortUrlResolveTimeoutSeconds = 0.0))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BilibiliPublisherConfigForm.validate(
+                BilibiliPublisherConfig(additionalShortUrlHosts = "https://short.example/path"),
+            )
+        }
+        BilibiliPublisherConfigForm.validate(
+            BilibiliPublisherConfig(additionalShortUrlHosts = "short.example\nSHORT.example"),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            BilibiliPublisherConfigForm.validate(
+                BilibiliPublisherConfig(additionalShortUrlHosts = "*.short.example"),
+            )
         }
     }
 }

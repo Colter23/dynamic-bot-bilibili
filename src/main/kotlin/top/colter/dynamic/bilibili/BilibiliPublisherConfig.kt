@@ -12,6 +12,7 @@ public data class BilibiliPublisherConfig(
     val replayWindowMinutes: Int = 0,
     val followGroupName: String = "Bot关注",
     val shortUrlResolveTimeoutSeconds: Double = 3.0,
+    val additionalShortUrlHosts: String = "",
     val liveDetectionEnabled: Boolean = true,
     val liveStatusBatchSize: Int = 30,
     val maxConsecutiveLoginFailures: Int = 3,
@@ -94,8 +95,16 @@ public object BilibiliPublisherConfigForm {
                 label = "短链接解析超时（秒）",
                 type = ConfigFieldType.NUMBER,
                 section = "关注与链接",
-                description = "解析 b23.tv 等短链接时最多等待多久。\n支持小数，例如 0.5 表示 0.5 秒。",
+                description = "解析 Bilibili 短链接时最多等待多久。\n为防止短链跳转访问内网地址，解析会直连且不使用系统代理；仅支持公网 HTTP/HTTPS 常用端口。\n支持小数，例如 0.5 表示 0.5 秒。",
                 min = 0,
+            ),
+            ConfigFieldSpec(
+                path = "additionalShortUrlHosts",
+                label = "额外短链域名",
+                type = ConfigFieldType.TEXT,
+                section = "关注与链接",
+                description = "添加 Bilibili 新增的短链域名，不要填写 https:// 或路径。\n内置支持 b23.tv 和 bili2233.cn。",
+                component = "SHORT_URL_HOST_LIST",
             ),
             ConfigFieldSpec(
                 path = "maxConsecutiveLoginFailures",
@@ -123,8 +132,33 @@ public object BilibiliPublisherConfigForm {
         require(config.requestIntervalSeconds >= 0.0) { "请求间隔不能为负数" }
         require(config.replayWindowMinutes >= 0) { "补发时间窗口不能为负数" }
         require(config.shortUrlResolveTimeoutSeconds > 0.0) { "短链接解析超时必须大于 0 秒" }
+        validateAdditionalShortUrlHosts(config.additionalShortUrlHosts)
         require(config.liveStatusBatchSize >= 1) { "直播状态批量查询数量不能小于 1" }
         require(config.maxConsecutiveLoginFailures >= 0) { "未登录熔断次数不能为负数" }
         require(config.requestBlockCooldownMinutes >= 0) { "风控暂停时长不能为负数" }
     }
+
+    internal fun additionalShortUrlHostSet(raw: String): Set<String> {
+        return raw.lineSequence()
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .map(String::lowercase)
+            .filter(::isValidShortUrlHost)
+            .toSet()
+    }
+
+    private fun validateAdditionalShortUrlHosts(raw: String) {
+        val hosts = raw.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+        require(hosts.all(::isValidShortUrlHost)) {
+            "额外短链域名必须是纯域名，不能包含协议、路径或通配符"
+        }
+    }
+
+    private fun isValidShortUrlHost(host: String): Boolean {
+        return host.length <= 253 && SHORT_URL_HOST_PATTERN.matches(host)
+    }
+
+    private val SHORT_URL_HOST_PATTERN = Regex(
+        "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+",
+    )
 }

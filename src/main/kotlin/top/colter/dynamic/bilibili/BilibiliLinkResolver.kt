@@ -37,7 +37,7 @@ internal class BilibiliLinkResolver(
     fun matchesLink(inputUrl: String): Boolean {
         val normalizedInput = inputUrl.trim().trimUrlPunctuation()
         if (normalizedInput.isBlank()) return false
-        return parseDirectLink(normalizedInput) != null || isBilibiliShortUrl(normalizedInput)
+        return parseDirectLink(normalizedInput) != null || isSupportedShortUrl(normalizedInput)
     }
 
     suspend fun parseLink(inputUrl: String): ParsedLink? {
@@ -45,7 +45,7 @@ internal class BilibiliLinkResolver(
         if (normalizedInput.isBlank()) return null
 
         parseDirectLink(normalizedInput)?.let { return it }
-        if (!isBilibiliShortUrl(normalizedInput)) return null
+        if (!isSupportedShortUrl(normalizedInput)) return null
 
         val expanded = requestFailureHandler.run("短链展开 url=$normalizedInput") {
             gateway.expandShortUrl(
@@ -280,13 +280,15 @@ internal class BilibiliLinkResolver(
         }
     }
 
-    private fun isBilibiliShortUrl(inputUrl: String): Boolean {
+    private fun isSupportedShortUrl(inputUrl: String): Boolean {
         val uri = runCatching { URI(inputUrl) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase() ?: return false
         if (scheme != "http" && scheme != "https") return false
 
         val host = uri.host?.lowercase() ?: return false
-        return host == "b23.tv" || host.endsWith(".b23.tv")
+        val configuredHosts = BilibiliPublisherConfigForm.additionalShortUrlHostSet(config.additionalShortUrlHosts)
+        return host == "b23.tv" || host.endsWith(".b23.tv") ||
+            host == "bili2233.cn" || host in configuredHosts
     }
 
     private fun String.trimUrlPunctuation(): String {

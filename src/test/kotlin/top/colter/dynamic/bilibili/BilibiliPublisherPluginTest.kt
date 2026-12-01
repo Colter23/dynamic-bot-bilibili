@@ -506,6 +506,73 @@ class BilibiliPublisherPluginTest {
     }
 
     @Test
+    fun `parseLink should expand built in bili2233 short links`() = runBlocking {
+        val shortUrl = "https://bili2233.cn/xX9kZez"
+        val gateway = defaultGateway(
+            shortUrlExpansions = mapOf(shortUrl to "https://www.bilibili.com/video/BV18mnm6MEqD"),
+        )
+        val plugin = testPlugin(gateway)
+        plugin.init()
+
+        val parsed = requireNotNull(plugin.parseLink(shortUrl))
+
+        assertEquals(LinkKinds.VIDEO, parsed.kind)
+        assertEquals("BV18mnm6MEqD", parsed.targetId)
+        assertEquals(listOf(shortUrl), gateway.expandedShortUrls)
+    }
+
+    @Test
+    fun `parseLink should expand configured exact short link host`() = runBlocking {
+        val shortUrl = "https://new-short.example/xX9kZez"
+        val gateway = defaultGateway(
+            shortUrlExpansions = mapOf(shortUrl to "https://www.bilibili.com/opus/774783779415785528"),
+        )
+        val plugin = testPlugin(
+            gateway,
+            config = testConfig().copy(additionalShortUrlHosts = " NEW-SHORT.EXAMPLE "),
+        )
+        plugin.init()
+
+        val parsed = requireNotNull(plugin.parseLink(shortUrl))
+
+        assertEquals(LinkKinds.DYNAMIC, parsed.kind)
+        assertEquals("774783779415785528", parsed.targetId)
+        assertEquals(listOf(shortUrl), gateway.expandedShortUrls)
+    }
+
+    @Test
+    fun `applying configured short link hosts should take effect without restart`() = runBlocking {
+        val shortUrl = "https://new-short.example/xX9kZez"
+        val gateway = defaultGateway(
+            shortUrlExpansions = mapOf(shortUrl to "https://www.bilibili.com/video/BV18mnm6MEqD"),
+        )
+        val plugin = testPlugin(gateway)
+        plugin.init()
+
+        val result = plugin.applyConfig(plugin.currentConfig().copy(additionalShortUrlHosts = "new-short.example"))
+
+        assertFalse(result.restartRequired)
+        val parsed = requireNotNull(plugin.parseLink(shortUrl))
+        assertEquals(LinkKinds.VIDEO, parsed.kind)
+        assertEquals("BV18mnm6MEqD", parsed.targetId)
+        assertEquals(listOf(shortUrl), gateway.expandedShortUrls)
+    }
+
+    @Test
+    fun `matchesLink should not match subdomains of configured short link hosts`() = runBlocking {
+        val gateway = defaultGateway()
+        val plugin = testPlugin(
+            gateway,
+            config = testConfig().copy(additionalShortUrlHosts = "new-short.example"),
+        )
+        plugin.init()
+
+        assertFalse(plugin.matchesLink("https://sub.new-short.example/xX9kZez"))
+        assertFalse(plugin.matchesLink("https://new-short.example.attacker.test/xX9kZez"))
+        assertTrue(gateway.expandedShortUrls.isEmpty())
+    }
+
+    @Test
     fun `parseLink should expand short links to localized Bilibili videos`() = runBlocking {
         val shortUrl = "https://b23.tv/localized"
         val gateway = defaultGateway(

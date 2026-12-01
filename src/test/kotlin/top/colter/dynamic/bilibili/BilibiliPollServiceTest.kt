@@ -1,11 +1,14 @@
 package top.colter.dynamic.bilibili
 
+import java.net.InetAddress
+import java.net.URI
 import java.time.LocalDateTime
 import java.time.ZoneId
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import top.colter.dynamic.core.data.PlatformId
 import top.colter.dynamic.core.link.LinkKinds
@@ -14,6 +17,32 @@ import top.colter.dynamic.core.link.LinkVideoQuality
 import top.colter.dynamic.core.link.ParsedLink
 
 class BilibiliPollServiceTest {
+    @Test
+    fun `short link redirect should stop before connecting to private target`() = runBlocking {
+        val connected = mutableListOf<String>()
+        val service = BilibiliPollService(
+            requestIntervalMs = 0,
+            shortUrlAddressResolver = { host ->
+                when (host) {
+                    "short.example" -> arrayOf(InetAddress.getByName("8.8.8.8"))
+                    "internal.example" -> arrayOf(InetAddress.getByName("192.168.1.10"))
+                    else -> emptyArray()
+                }
+            },
+            shortUrlRequestExecutor = { uri, addresses, _ ->
+                connected += uri.toString()
+                assertEquals(listOf("8.8.8.8"), addresses.map(InetAddress::getHostAddress))
+                BilibiliShortUrlResponse(302, "https://internal.example/admin")
+            },
+        )
+
+        val expanded = service.expandShortUrl("https://short.example/code", 1_000)
+
+        assertNull(expanded)
+        assertEquals(listOf("https://short.example/code"), connected)
+        service.close()
+    }
+
     @Test
     fun `parse live start time should support epoch seconds`() {
         assertEquals(1_735_689_600L, "1735689600".parseLiveStartEpochSeconds())

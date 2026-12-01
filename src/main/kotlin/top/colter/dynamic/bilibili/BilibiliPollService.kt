@@ -9,6 +9,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import io.ktor.client.request.parameter
 import java.util.concurrent.atomic.AtomicLong
 import top.colter.bilibili.api.downloadVideo
@@ -70,8 +73,11 @@ import top.colter.bilibili.api.searchUser
 import top.colter.bilibili.api.unfollow
 import top.colter.bilibili.data.user.BiliUserInfo
 import java.io.File
-import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Proxy
 import java.net.URI
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -365,6 +371,9 @@ internal class BilibiliPollService(
     private val clockMillis: () -> Long = System::currentTimeMillis,
     private val loginTimeoutMillis: Long = 210_000,
     private val validationTimeoutMillis: Long = 15_000,
+    private val shortUrlAddressResolver: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
+    private val shortUrlRequestExecutor: (URI, List<InetAddress>, Int) -> BilibiliShortUrlResponse =
+        ::executeBilibiliShortUrlRequest,
 ) : BilibiliPlatformGateway {
     private val sessionLogger = loggerFor<BilibiliPollService>()
     private val clientLock = Any()
@@ -1192,24 +1201,18 @@ internal class BilibiliPollService(
         var current = initialUrl
         repeat(MAX_SHORT_URL_REDIRECTS) {
             val uri = runCatching { URI(current) }.getOrNull() ?: return null
-            val connection = runCatching { uri.toURL().openConnection() as? HttpURLConnection }
-                .getOrNull()
-                ?: return null
-            try {
-                connection.instanceFollowRedirects = false
-                connection.requestMethod = "GET"
-                connection.connectTimeout = timeoutMs
-                connection.readTimeout = timeoutMs
-                val statusCode = connection.responseCode
-                if (statusCode in HTTP_REDIRECT_RANGE) {
-                    val location = connection.getHeaderField("Location") ?: return null
-                    current = uri.resolve(location).toString()
-                    return@repeat
-                }
-                return current
-            } finally {
-                connection.disconnect()
+            if (!BilibiliShortUrlRedirectPolicy.isAllowedUri(uri)) return null
+            val addresses = runCatching { shortUrlAddressResolver(uri.host) }.getOrNull()?.toList().orEmpty()
+            if (!BilibiliShortUrlRedirectPolicy.isAllowedTarget(uri, addresses)) return null
+            val response = shortUrlRequestExecutor(uri, addresses, timeoutMs)
+            if (response.statusCode in HTTP_REDIRECT_RANGE) {
+                val location = response.location ?: return null
+                val next = runCatching { uri.resolve(location) }.getOrNull() ?: return null
+                if (!BilibiliShortUrlRedirectPolicy.isAllowedUri(next)) return null
+                current = next.toString()
+                return@repeat
             }
+            return current
         }
         return current
     }
@@ -1225,6 +1228,93 @@ internal class BilibiliPollService(
         private fun Int.isFollowingRelation(): Boolean {
             return (this and FOLLOWING_ATTRIBUTE) != 0
         }
+    }
+}
+
+internal object BilibiliShortUrlRedirectPolicy {
+    fun isAllowedTarget(uri: URI, addresses: Collection<InetAddress>): Boolean {
+        return isAllowedUri(uri) && addresses.isNotEmpty() && addresses.all { it.isPublicUnicast() }
+    }
+
+    fun isAllowedUri(uri: URI): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        if (uri.host.isNullOrBlank() || uri.rawUserInfo != null) return false
+        return when (scheme) {
+            "http" -> uri.port == -1 || uri.port == 80
+            "https" -> uri.port == -1 || uri.port == 443
+            else -> false
+        }
+    }
+
+    private fun InetAddress.isPublicUnicast(): Boolean {
+        if (isAnyLocalAddress || isLoopbackAddress || isLinkLocalAddress || isSiteLocalAddress || isMulticastAddress) {
+            return false
+        }
+        val bytes = address
+        if (bytes.size == 4) {
+            val first = bytes[0].toInt() and 0xff
+            val second = bytes[1].toInt() and 0xff
+            val third = bytes[2].toInt() and 0xff
+            return when {
+                first == 0 || first == 10 || first == 127 -> false
+                first == 100 && second in 64..127 -> false
+                first == 169 && second == 254 -> false
+                first == 172 && second in 16..31 -> false
+                first == 192 && second == 0 -> false
+                first == 192 && second == 88 && third == 99 -> false
+                first == 192 && second == 168 -> false
+                first == 198 && second in 18..19 -> false
+                first == 198 && second == 51 && third == 100 -> false
+                first == 203 && second == 0 && third == 113 -> false
+                first >= 224 -> false
+                else -> true
+            }
+        }
+        if (bytes.size == 16) {
+            val first = bytes[0].toInt() and 0xff
+            val second = bytes[1].toInt() and 0xff
+            val third = bytes[2].toInt() and 0xff
+            val fourth = bytes[3].toInt() and 0xff
+            if ((first and 0xe0) != 0x20) return false
+            if (first == 0x20 && second == 0x01 && third == 0x0d && fourth == 0xb8) return false
+            if (first == 0x20 && second == 0x01 && third == 0x00 && fourth <= 0x01) return false
+            if (first == 0x20 && second == 0x02) return false
+            if (first == 0x3f && second == 0xff && (third and 0xf0) == 0x00) return false
+            return true
+        }
+        return false
+    }
+}
+
+internal data class BilibiliShortUrlResponse(
+    val statusCode: Int,
+    val location: String?,
+)
+
+private fun executeBilibiliShortUrlRequest(
+    uri: URI,
+    addresses: List<InetAddress>,
+    timeoutMs: Int,
+): BilibiliShortUrlResponse {
+    val expectedHost = uri.host.trim('[', ']').trimEnd('.')
+    val client = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .dns(Dns { host ->
+            if (!host.trimEnd('.').equals(expectedHost, ignoreCase = true)) {
+                throw UnknownHostException("短链接解析期间主机名发生变化")
+            }
+            addresses
+        })
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        .build()
+    val request = Request.Builder().url(uri.toString()).get().build()
+    return client.newCall(request).execute().use { response ->
+        BilibiliShortUrlResponse(response.code, response.header("Location"))
     }
 }
 
