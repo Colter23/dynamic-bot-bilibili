@@ -30,6 +30,7 @@ import kotlinx.serialization.json.longOrNull
 import top.colter.bilibili.client.BiliClient
 import top.colter.bilibili.data.EditCookie
 import top.colter.bilibili.exception.BiliLoginException
+import top.colter.bilibili.exception.BiliBanException
 import top.colter.bilibili.tools.json
 import top.colter.dynamic.core.data.MediaKind
 import top.colter.dynamic.core.data.MediaRef
@@ -211,6 +212,7 @@ internal class BilibiliSessionProtocol(
                     if (post) setBody(FormDataContent(Parameters.build { params.forEach { (key, value) -> append(key, value) } }))
                     else params.forEach { (key, value) -> parameter(key, value) }
                 }
+                if (response.status.value == 412) throw BiliBanException("Bilibili HTTP 412 请求被拦截")
                 if (response.status.value !in 200..299) throw BilibiliSessionException("Bilibili 登录接口 HTTP ${response.status.value}")
                 response.bodyAsText()
             }

@@ -42,10 +42,8 @@ public object BilibiliPublisherConfigForm {
                 label = "接口请求间隔（秒）",
                 type = ConfigFieldType.NUMBER,
                 section = "轮询与风控",
-                description = "连续请求 Bilibili 接口之间等多久。\n用于降低触发风控的概率。",
+                description = "Bilibili API 操作开始之间的最小间隔；并发请求会排队，较慢的操作不会额外等待完整间隔。\n修改后即时生效，用于降低触发风控的概率。",
                 min = 0,
-                restartRequired = true,
-                restartTarget = "Bilibili 插件",
             ),
             ConfigFieldSpec(
                 path = "liveDetectionEnabled",

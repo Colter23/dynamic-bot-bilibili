@@ -2545,6 +2545,23 @@ class BilibiliPublisherPluginTest {
     }
 
     @Test
+    fun `request interval changes apply without requiring plugin restart`() {
+        val scheduler = testScheduler()
+        val gateway = defaultGateway()
+        val plugin = testPlugin(
+            gateway,
+            config = testConfig(requestIntervalSeconds = 0.0),
+            taskScheduler = scheduler,
+        )
+
+        plugin.init()
+        val result = plugin.applyConfig(plugin.currentConfig().copy(requestIntervalSeconds = 1.5))
+
+        assertFalse(result.restartRequired)
+        assertTrue(result.message.contains("已保存并生效"))
+    }
+
+    @Test
     fun `poll service checkLoginState should map BiliLoginException to failed result`() = runBlocking {
         val service = BilibiliPollService(
             requestIntervalMs = 0,

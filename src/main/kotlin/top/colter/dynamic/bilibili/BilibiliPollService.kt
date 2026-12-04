@@ -49,6 +49,7 @@ import top.colter.bilibili.data.video.BiliVideo
 import top.colter.bilibili.data.video.BiliVideoDownloadResult
 import top.colter.bilibili.data.video.BiliVideoQuality as BiliClientVideoQuality
 import top.colter.bilibili.exception.BiliDownloadException
+import top.colter.bilibili.exception.BiliBanException
 import top.colter.bilibili.exception.BiliLoginException
 import top.colter.dynamic.core.link.LinkVideoDownloadRequest
 import top.colter.dynamic.core.link.LinkVideoDownloadResult
@@ -164,6 +165,12 @@ private fun BiliUserInfo.toPublisherSnapshot(): BilibiliPublisherSnapshot {
 
 internal interface BilibiliPlatformGateway {
     fun close() {
+    }
+
+    fun configureRequestFailureHandler(handler: BilibiliRequestFailureHandler) {
+    }
+
+    fun updateRequestInterval(intervalMillis: Long) {
     }
 
     suspend fun fetchNewDynamicPage(page: Int = 1, type: String = "all"): BiliDynamicList {
@@ -321,6 +328,7 @@ internal class BilibiliClientQrLoginGateway(
     private val pollIntervalMs: Long = 2000,
     private val timeoutMs: Long = 180_000,
     private val requestTimeoutMs: Long = 15_000,
+    private val requestThrottle: BilibiliRequestThrottle? = null,
 ) : BilibiliQrLoginGateway {
     override suspend fun loginByQrCode(
         onQrCode: suspend (QrCodeLoginData) -> Unit,
@@ -348,8 +356,13 @@ internal class BilibiliClientQrLoginGateway(
 
     private suspend fun <T> read(block: suspend () -> T): T {
         repeat(3) { attempt ->
-            try { return withTimeout(requestTimeoutMs) { block() } }
-            catch (e: CancellationException) { currentCoroutineContext().ensureActive(); if (attempt == 2) throw e }
+            try {
+                return withTimeout(requestTimeoutMs) {
+                    requestThrottle?.execute(allowDuringCooldown = true) { block() } ?: block()
+                }
+            } catch (e: BilibiliRequestCooldownException) {
+                throw e
+            } catch (e: CancellationException) { currentCoroutineContext().ensureActive(); if (attempt == 2) throw e }
             catch (e: java.io.IOException) { if (attempt == 2) throw BilibiliSessionException("扫码登录网络请求失败，请稍后重试") }
             delay(1_000L * (attempt + 1))
         }
@@ -365,7 +378,7 @@ internal class BilibiliPollService(
     private val requestIntervalMs: Long,
     client: BiliClient = BilibiliSessionClient(boundedRequests = false),
     private val currentUserNavProvider: (suspend () -> BiliUserInfo)? = null,
-    private val qrLoginGatewayFactory: () -> BilibiliQrLoginGateway = { BilibiliClientQrLoginGateway() },
+    private val qrLoginGatewayFactory: (() -> BilibiliQrLoginGateway)? = null,
     private val sessionClientFactory: () -> BiliClient = { BilibiliSessionClient(boundedRequests = false) },
     private val sessionProtocol: BilibiliSessionProtocol = BilibiliSessionProtocol(),
     private val clockMillis: () -> Long = System::currentTimeMillis,
@@ -374,6 +387,7 @@ internal class BilibiliPollService(
     private val shortUrlAddressResolver: (String) -> Array<InetAddress> = { InetAddress.getAllByName(it) },
     private val shortUrlRequestExecutor: (URI, List<InetAddress>, Int) -> BilibiliShortUrlResponse =
         ::executeBilibiliShortUrlRequest,
+    private val requestThrottle: BilibiliRequestThrottle = BilibiliRequestThrottle(requestIntervalMs),
 ) : BilibiliPlatformGateway {
     private val sessionLogger = loggerFor<BilibiliPollService>()
     private val clientLock = Any()
@@ -387,6 +401,26 @@ internal class BilibiliPollService(
     private val persistenceMutex = Mutex()
     private var lastRefreshAttemptAt = Long.MIN_VALUE
     @Volatile private var session = BilibiliStoredSession()
+    @Volatile private var requestFailureHandler: BilibiliRequestFailureHandler? = null
+
+    init {
+        requestThrottle.configure(
+            requestGate = { requestFailureHandler?.ensureRequestBlockCooldownInactive() },
+            onRequestBlocked = { error -> requestFailureHandler?.recordRequestBlock("Bilibili API 请求被拦截", error) },
+        )
+    }
+
+    override fun configureRequestFailureHandler(handler: BilibiliRequestFailureHandler) {
+        requestFailureHandler = handler
+        requestThrottle.configure(
+            requestGate = handler::ensureRequestBlockCooldownInactive,
+            onRequestBlocked = { error -> handler.recordRequestBlock("Bilibili API 请求被拦截", error) },
+        )
+    }
+
+    override fun updateRequestInterval(intervalMillis: Long) {
+        requestThrottle.updateInterval(intervalMillis)
+    }
 
     override fun close() {
         synchronized(clientLock) {
@@ -512,19 +546,21 @@ internal class BilibiliPollService(
             val resolved = request.resource?.takeIf { it.platformId == request.parsedLink.platformId && it.id == normalized }
             val parameters = resolved?.downloadParameters
             val resolvedCid = parameters?.get("cid")?.jsonPrimitive?.longOrNull?.takeIf { it > 0 }
-            val detail = if (resolvedCid == null) client.getVideoDetail(aid = aid, bvid = bvid) else null
+            val detail = if (resolvedCid == null) requestThrottle.execute { client.getVideoDetail(aid = aid, bvid = bvid) } else null
             val videoAid = detail?.aid ?: parameters?.get("aid")?.jsonPrimitive?.longOrNull ?: aid
             val videoBvid = detail?.bvid ?: parameters?.get("bvid")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: bvid
             val videoCid = detail?.cid ?: resolvedCid!!
             val quality = request.quality.toBiliClientQuality()
-            val playUrl = client.getVideoPlayUrl(
+            val playUrl = requestThrottle.execute { client.getVideoPlayUrl(
                 aid = videoAid,
                 bvid = videoBvid,
                 cid = videoCid,
                 quality = quality,
-            )
+            ) }
             if (request.maxBytes > 0) {
-                val probedSize = client.probeVideoDownloadSize(playUrl = playUrl, aid = videoAid, bvid = videoBvid, quality = quality)
+                val probedSize = requestThrottle.execute {
+                    client.probeVideoDownloadSize(playUrl = playUrl, aid = videoAid, bvid = videoBvid, quality = quality)
+                }
                 val totalBytes = probedSize.totalBytes
                     ?: throw BiliDownloadException("无法探测视频下载大小")
                 if (totalBytes > request.maxBytes) {
@@ -559,8 +595,6 @@ internal class BilibiliPollService(
         } catch (e: Throwable) {
             cleanupVideoCacheFiles(directory, fileName)
             throw e.toUserFacingDownloadError()
-        } finally {
-            applyRequestDelay()
         } }
     }
 
@@ -717,7 +751,7 @@ internal class BilibiliPollService(
     }
 
     override suspend fun refreshCookieSession() {
-        refreshSession(force = false)
+        refreshSession(force = false, allowDuringCooldown = false)
     }
 
     override suspend fun checkLoginState(): PublisherLoginResult {
@@ -725,13 +759,15 @@ internal class BilibiliPollService(
             return PublisherLoginResult(PublisherLoginStatus.FAILED, "Bilibili 未登录")
         }
         val result = try {
-            var previousClient: BiliClient? = null
+            withTimeout(validationTimeoutMillis) { callWithRequestDelay { validate(it) } }
+        } catch (e: BilibiliRequestCooldownException) {
+            PublisherLoginResult(PublisherLoginStatus.FAILED, e.message ?: "Bilibili 风控冷却中")
+        } catch (e: BiliLoginException) {
             try {
-                withTimeout(validationTimeoutMillis) { withClient { previousClient = it; validate(it) } }
-            } catch (e: BiliLoginException) {
                 recoverSession()
-                if (synchronized(clientLock) { client === previousClient }) throw e
-                withTimeout(validationTimeoutMillis) { withClient { validate(it) } }
+                withTimeout(validationTimeoutMillis) { callWithRequestDelay { validate(it) } }
+            } catch (e: Exception) {
+                PublisherLoginResult(PublisherLoginStatus.FAILED, safeLoginFailure(e))
             }
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
@@ -746,8 +782,6 @@ internal class BilibiliPollService(
                 status = PublisherLoginStatus.FAILED,
                 message = safeLoginFailure(e),
             )
-        } finally {
-            applyRequestDelay()
         }
         return result.withRenewalWarning(exportSession())
     }
@@ -796,10 +830,14 @@ internal class BilibiliPollService(
                 current != state.copy(credentialDigest = current.credentialDigest) ||
                 state.credentialDigest != bilibiliCredentialDigest(cookies)) return@withLock
             val next = try {
-                withClient(version) { sessionProtocol.confirm(it, current.pendingConfirmationToken) }
+                requestThrottle.execute {
+                    withClient(version) { sessionProtocol.confirm(it, current.pendingConfirmationToken) }
+                }
                 current.copy(pendingConfirmationToken = "", failureCount = 0, nextAttemptAtMillis = 0)
             } catch (_: BilibiliLoginReplacedException) {
                 return@withLock
+            } catch (_: BilibiliRequestCooldownException) {
+                current
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 val failures = (current.failureCount + 1).coerceAtMost(4)
@@ -860,7 +898,11 @@ internal class BilibiliPollService(
         onStatusChanged: suspend (PublisherLoginResult) -> Unit,
     ): PublisherLoginResult {
         val version = beginCredentialUpdate()
-        val gateway = qrLoginGatewayFactory()
+        val gateway = qrLoginGatewayFactory?.invoke()
+            ?: BilibiliClientQrLoginGateway(
+                client = BilibiliSessionClient(),
+                requestThrottle = requestThrottle,
+            )
         return try {
             withTimeout(loginTimeoutMillis) {
                 val outcome = gateway.loginByQrCode(
@@ -893,24 +935,20 @@ internal class BilibiliPollService(
         }
     }
 
-    private suspend fun applyRequestDelay() {
-        if (requestIntervalMs > 0) {
-            delay(requestIntervalMs)
-        }
-    }
-
-    private suspend fun <T> callWithRequestDelay(retryAfterLogin: Boolean = true, block: suspend (BiliClient) -> T): T {
+    private suspend fun <T> callWithRequestDelay(
+        retryAfterLogin: Boolean = true,
+        block: suspend (BiliClient) -> T,
+    ): T {
         var previousClient: BiliClient? = null
         return try {
-            try { withClient { previousClient = it; block(it) } }
-            catch (e: BiliLoginException) {
-                if (!retryAfterLogin) throw e
-                recoverSession()
-                if (synchronized(clientLock) { client === previousClient }) throw e
-                withClient(block = block)
+            requestThrottle.execute {
+                withClient { previousClient = it; block(it) }
             }
-        } finally {
-            applyRequestDelay()
+        } catch (e: BiliLoginException) {
+            if (!retryAfterLogin) throw e
+            recoverSession()
+            if (synchronized(clientLock) { client === previousClient }) throw e
+            requestThrottle.execute { withClient { block(it) } }
         }
     }
 
@@ -946,12 +984,21 @@ internal class BilibiliPollService(
 
     private suspend fun recoverSession() {
         try {
-            refreshSession(force = true)
+            refreshSession(force = true, allowDuringCooldown = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             sessionLogger.warn { "Bilibili 登录恢复未完成：${safeLoginFailure(e)}" }
         }
+    }
+
+    private suspend fun <T> withClientCandidate(
+        candidate: BiliClient,
+        allowDuringCooldown: Boolean = false,
+        bypassQueue: Boolean = false,
+        block: suspend (BiliClient) -> T,
+    ): T = requestThrottle.execute(allowDuringCooldown, bypassQueue) {
+        block(candidate)
     }
 
     private fun install(candidate: BiliClient, version: Long, state: BilibiliStoredSession): Boolean = synchronized(clientLock) {
@@ -974,8 +1021,9 @@ internal class BilibiliPollService(
         ))
     }
 
-    private suspend fun refreshSession(force: Boolean) = refreshMutex.withLock {
+    private suspend fun refreshSession(force: Boolean, allowDuringCooldown: Boolean = false) = refreshMutex.withLock {
         val now = clockMillis()
+        if (!allowDuringCooldown) requestFailureHandler?.ensureRequestBlockCooldownInactive()
         val (version, previous, cookies) = synchronized(clientLock) {
             val current = session
             if (closed || credentialUpdateVersion != null || current.refreshToken.isBlank() || current.requiresLogin || current.pendingConfirmationToken.isNotBlank() ||
@@ -989,16 +1037,16 @@ internal class BilibiliPollService(
         try {
             withTimeout(60_000) {
                 importBilibiliCookies(candidate, cookies)
-                val info = sessionProtocol.refreshInfo(candidate)
+                val info = withClientCandidate(candidate, allowDuringCooldown) { sessionProtocol.refreshInfo(it) }
                 if (!info.refresh) {
                     synchronized(clientLock) {
                         if (generation.get() == version) session = previous.copy(lastCheckAtMillis = now, failureCount = 0, nextAttemptAtMillis = 0)
                     }
                     return@withTimeout
                 }
-                val token = sessionProtocol.refresh(candidate, previous.refreshToken, info.timestamp)
+                val token = withClientCandidate(candidate, allowDuringCooldown) { sessionProtocol.refresh(it, previous.refreshToken, info.timestamp) }
                 importBilibiliCookies(candidate, exportBilibiliCookies(candidate))
-                val verified = validate(candidate)
+                val verified = withClientCandidate(candidate, allowDuringCooldown) { validate(it) }
                 if (verified.account?.userId != previous.accountId || previous.accountId.isBlank()) {
                     throw BilibiliSessionException("Bilibili 续期账号不一致，请重新扫码登录", requiresLogin = true)
                 }
@@ -1007,6 +1055,12 @@ internal class BilibiliPollService(
                     pendingConfirmationToken = previous.refreshToken, lastCheckAtMillis = now,
                 ))
             }
+        } catch (e: BilibiliRequestCooldownException) {
+            throw e
+        } catch (e: BiliBanException) {
+            val message = requestFailureHandler?.recordRequestBlock("Bilibili 登录凭据续期", e)
+            if (message != null) throw BilibiliRequestCooldownException(message, e)
+            throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             synchronized(clientLock) {
@@ -1028,6 +1082,7 @@ internal class BilibiliPollService(
 
     private fun safeLoginFailure(error: Exception): String = when (error) {
         is BilibiliSessionException -> error.reason
+        is BilibiliRequestCooldownException -> error.message ?: "Bilibili 风控冷却中"
         is BiliLoginException -> "Bilibili 未登录"
         is CancellationException -> "Bilibili 登录请求超时，请稍后重试"
         else -> "Bilibili 登录请求失败（${error.javaClass.simpleName}），请稍后重试"
@@ -1111,7 +1166,7 @@ internal class BilibiliPollService(
         return try {
             withTimeout(validationTimeoutMillis) {
                 importer(candidate)
-                val result = validate(candidate)
+                val result = withClientCandidate(candidate, allowDuringCooldown = true, bypassQueue = true) { validate(it) }
                 currentCoroutineContext().ensureActive()
                 installed = install(candidate, version, BilibiliStoredSession(
                     accountId = result.account?.userId.orEmpty(), refreshToken = refreshToken,

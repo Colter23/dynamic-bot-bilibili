@@ -236,6 +236,7 @@ internal class BilibiliPublisherRuntime() :
             configProvider = { config },
             notificationPublisher = notificationPublisher,
         )
+        pollService.configureRequestFailureHandler(requestFailureHandler)
         linkResolver = BilibiliLinkResolver(
             platformId = platformId,
             configProvider = { config },
@@ -330,10 +331,14 @@ internal class BilibiliPublisherRuntime() :
                 followService.resetFollowGroupCache()
             }
         }
+        if (previous.requestIntervalSeconds != next.requestIntervalSeconds &&
+            ::pollService.isInitialized && !pollServiceClosed
+        ) {
+            pollService.updateRequestInterval(secondsToMillis(next.requestIntervalSeconds, minimumMillis = 0))
+        }
 
         val restartTargets = if (
             previous.pollingIntervalSeconds != next.pollingIntervalSeconds ||
-            previous.requestIntervalSeconds != next.requestIntervalSeconds ||
             previous.cookiesJson != next.cookiesJson
         ) {
             listOf("Bilibili 插件")
@@ -344,10 +349,13 @@ internal class BilibiliPublisherRuntime() :
             changed = true,
             restartRequired = restartTargets.isNotEmpty(),
             restartTargets = restartTargets,
-            message = if (restartTargets.isEmpty()) {
-                "Bilibili 配置已保存并生效"
-            } else {
-                "Bilibili 配置已保存；需要重启 Bilibili 插件以重建轮询服务"
+            message = when {
+                restartTargets.isEmpty() ->
+                    "Bilibili 配置已保存并生效"
+                "Bilibili 插件" in restartTargets ->
+                    "Bilibili 配置已保存；需要重启 Bilibili 插件以重建轮询服务"
+                else ->
+                    "Bilibili 配置已保存；需要重启 Bilibili 插件以应用配置"
             },
         )
     }
@@ -560,7 +568,7 @@ internal class BilibiliPublisherRuntime() :
         val result = pollService.loginByCookie(cookie)
         val saved = result.status != PublisherLoginStatus.SUCCESS || persistSessionAndConfirm()
         if (result.status == PublisherLoginStatus.SUCCESS) {
-            requestFailureHandler.recordSuccess("Cookie 登录")
+            requestFailureHandler.recordSuccess("Cookie 登录", clearRequestBlockCooldown = false)
             bootstrapLoggedInState(allowReplay = !taskScheduler.isRunning(detectTaskId))
         }
         return if (saved) result else result.copy(message = "登录成功，但凭据暂未保存，将自动重试；请勿立即重启")
@@ -575,7 +583,7 @@ internal class BilibiliPublisherRuntime() :
         val result = pollService.loginByQrCode(onQrCode, onStatusChanged)
         val saved = result.status != PublisherLoginStatus.SUCCESS || persistSessionAndConfirm()
         if (result.status == PublisherLoginStatus.SUCCESS) {
-            requestFailureHandler.recordSuccess("二维码登录")
+            requestFailureHandler.recordSuccess("二维码登录", clearRequestBlockCooldown = false)
             bootstrapLoggedInState(allowReplay = !taskScheduler.isRunning(detectTaskId))
         }
         return if (saved) result else result.copy(message = "登录成功，但凭据暂未保存，将自动重试；请勿立即重启")
@@ -1424,6 +1432,9 @@ internal class BilibiliPublisherRuntime() :
 
     private fun rebuildPollService() {
         pollService = serviceFactory(secondsToMillis(config.requestIntervalSeconds, minimumMillis = 0))
+        if (::requestFailureHandler.isInitialized) {
+            pollService.configureRequestFailureHandler(requestFailureHandler)
+        }
         pollServiceClosed = false
     }
 

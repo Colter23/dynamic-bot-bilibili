@@ -24,6 +24,7 @@ import top.colter.bilibili.data.login.QrCodeLoginData
 import top.colter.bilibili.data.login.QrCodeLoginResult
 import top.colter.bilibili.data.login.QrCodeLoginStatus
 import top.colter.bilibili.exception.BiliLoginException
+import top.colter.bilibili.exception.BiliBanException
 import top.colter.dynamic.core.plugin.PublisherLoginResult
 import top.colter.dynamic.core.plugin.PublisherLoginStatus
 import java.io.IOException
@@ -36,6 +37,21 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class BilibiliSessionTest {
+    @Test
+    fun `session protocol preserves HTTP 412 as a risk control failure`() = runBlocking {
+        val client = MockBiliClient {
+            respond("blocked", HttpStatusCode(412, "Precondition Failed"))
+        }
+
+        try {
+            client.importEditCookiesJson(cookieJson("old"), true)
+            val error = runCatching { BilibiliSessionProtocol().refreshInfo(client) }.exceptionOrNull()
+            assertTrue(error is BiliBanException)
+        } finally {
+            client.close()
+        }
+    }
+
     @Test
     fun `QR login stays pending until account verification and retains refresh token`() = runBlocking {
         val verifying = CompletableDeferred<Unit>()

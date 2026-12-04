@@ -17,6 +17,10 @@ class BilibiliPublisherConfigFormTest {
         assertTrue(pollingField.restartRequired)
         assertEquals(1L, pollingField.min)
         assertTrue(pollingField.description.contains("秒"))
+
+        val requestIntervalField = BilibiliPublisherConfigForm.spec.fields.single { it.path == "requestIntervalSeconds" }
+        assertFalse(requestIntervalField.restartRequired)
+        assertTrue(requestIntervalField.description.contains("即时生效"))
     }
 
     @Test

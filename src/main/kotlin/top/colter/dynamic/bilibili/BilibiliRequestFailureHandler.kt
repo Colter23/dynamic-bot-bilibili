@@ -20,9 +20,10 @@ internal class BilibiliRequestFailureHandler(
     private val notificationPublisher: SystemNotificationPublisher = NoopSystemNotificationPublisher,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
 ) {
-    private var consecutiveLoginFailures: Int = 0
-    private var pollingPausedByLoginFailure: Boolean = false
-    private var requestBlockPausedUntilMillis: Long? = null
+    @Volatile private var consecutiveLoginFailures: Int = 0
+    @Volatile private var pollingPausedByLoginFailure: Boolean = false
+    @Volatile private var requestBlockPausedUntilMillis: Long? = null
+    private val requestBlockLock = Any()
     private var missingCsrfNotificationPublished: Boolean = false
 
     fun isPollingPaused(): Boolean {
@@ -52,9 +53,11 @@ internal class BilibiliRequestFailureHandler(
         operation: String,
         confirmsLogin: Boolean = true,
         preserveRequestBlockCooldown: Boolean = false,
+        clearRequestBlockCooldown: Boolean = true,
     ) {
         val wasPausedByLogin = pollingPausedByLoginFailure
-        val wasPausedByRequestBlock = !preserveRequestBlockCooldown && requestBlockPausedUntilMillis != null
+        val wasPausedByRequestBlock = clearRequestBlockCooldown && !preserveRequestBlockCooldown &&
+            synchronized(requestBlockLock) { requestBlockPausedUntilMillis != null }
         if ((confirmsLogin && (consecutiveLoginFailures > 0 || wasPausedByLogin)) || wasPausedByRequestBlock) {
             requestFailureLogger.info {
                 "Bilibili 请求已恢复：operation=$operation，之前连续未登录失败=$consecutiveLoginFailures，之前风控冷却=${wasPausedByRequestBlock}"
@@ -64,7 +67,9 @@ internal class BilibiliRequestFailureHandler(
             consecutiveLoginFailures = 0
             pollingPausedByLoginFailure = false
         }
-        if (!preserveRequestBlockCooldown) requestBlockPausedUntilMillis = null
+        if (clearRequestBlockCooldown && !preserveRequestBlockCooldown) {
+            synchronized(requestBlockLock) { requestBlockPausedUntilMillis = null }
+        }
         if (wasPausedByLogin && confirmsLogin) {
             publishNotification(
                 SystemNotificationPublishRequest(
@@ -93,10 +98,13 @@ internal class BilibiliRequestFailureHandler(
 
     suspend fun recordFailure(operation: String, error: Throwable) {
         if (error is CancellationException) throw error
+        if (error is BilibiliRequestCooldownException) return
 
         when (error) {
             is BiliLoginException -> recordLoginFailure(operation, error)
             is BiliBanException -> recordRequestBlockFailure(operation, error)
+            is io.ktor.client.plugins.ClientRequestException if error.response.status.value == 412 ->
+                recordRequestBlockFailure(operation, BiliBanException("Bilibili HTTP 412 请求被拦截"))
             is BiliAuthException if error.isMissingBilibiliCsrfToken() -> recordMissingCsrfFailure(operation, error)
             is BiliAuthException -> recordNonLoginBiliFailure(
                 operation = operation,
@@ -158,12 +166,15 @@ internal class BilibiliRequestFailureHandler(
             return
         }
 
-        val wasActive = isRequestBlockCooldownActive()
-        val until = clockMillis() + cooldownMinutes * MILLIS_PER_MINUTE
-        requestBlockPausedUntilMillis = maxOf(requestBlockPausedUntilMillis ?: 0L, until)
+        val (wasActive, pausedUntil) = synchronized(requestBlockLock) {
+            val active = isRequestBlockCooldownActive()
+            val until = clockMillis() + cooldownMinutes * MILLIS_PER_MINUTE
+            requestBlockPausedUntilMillis = maxOf(requestBlockPausedUntilMillis ?: 0L, until)
+            active to requestBlockPausedUntilMillis
+        }
         if (wasActive) {
             requestFailureLogger.warn(error) {
-                "Bilibili 轮询仍处于风控冷却状态：operation=$operation，暂停到=${requestBlockPausedUntilMillis}"
+                "Bilibili 轮询仍处于风控冷却状态：operation=$operation，暂停到=$pausedUntil"
             }
             return
         }
@@ -181,7 +192,7 @@ internal class BilibiliRequestFailureHandler(
                 details = mapOf(
                     "operation" to operation,
                     "cooldownMinutes" to cooldownMinutes.toString(),
-                    "pausedUntilMillis" to requestBlockPausedUntilMillis.toString(),
+                    "pausedUntilMillis" to pausedUntil.toString(),
                     "error" to (error.message ?: "未知"),
                 ),
             ),
@@ -251,8 +262,24 @@ internal class BilibiliRequestFailureHandler(
     }
 
     fun isRequestBlockCooldownActive(): Boolean {
-        val pausedUntil = requestBlockPausedUntilMillis ?: return false
+        val pausedUntil = synchronized(requestBlockLock) { requestBlockPausedUntilMillis } ?: return false
         return clockMillis() < pausedUntil
+    }
+
+    suspend fun recordRequestBlock(operation: String, error: Throwable): String? {
+        val ban = error as? BiliBanException ?: BiliBanException(error.message ?: "Bilibili 请求被风控")
+        recordRequestBlockFailure(operation, ban)
+        if (!isRequestBlockCooldownActive()) return null
+        val remainingMillis = (synchronized(requestBlockLock) { requestBlockPausedUntilMillis } ?: return null) - clockMillis()
+        val remainingMinutes = ((remainingMillis + MILLIS_PER_MINUTE - 1) / MILLIS_PER_MINUTE).coerceAtLeast(1)
+        return "Bilibili 风控冷却中，约 $remainingMinutes 分钟后恢复"
+    }
+
+    fun ensureRequestBlockCooldownInactive() {
+        if (!isRequestBlockCooldownActive()) return
+        val remainingMillis = (synchronized(requestBlockLock) { requestBlockPausedUntilMillis } ?: return) - clockMillis()
+        val remainingMinutes = ((remainingMillis + MILLIS_PER_MINUTE - 1) / MILLIS_PER_MINUTE).coerceAtLeast(1)
+        throw BilibiliRequestCooldownException("Bilibili 风控冷却中，约 $remainingMinutes 分钟后恢复", BiliBanException("request cooldown"))
     }
 
     private suspend fun publishNotification(request: SystemNotificationPublishRequest) {
@@ -266,3 +293,5 @@ internal class BilibiliRequestFailureHandler(
         private const val MILLIS_PER_MINUTE: Long = 60_000L
     }
 }
+
+internal class BilibiliRequestCooldownException(message: String, cause: Throwable) : IllegalStateException(message, cause)
